@@ -273,6 +273,152 @@ void CServerInfo::sendRulesList(const netadr_t& to)
 	sendResponse(to, m_respRules);
 }
 
+void CServerInfo::sendXash3DInfoResponse(const netadr_t& to)
+{
+	uint8 buf[512];
+	CSizeBuf szbuf(buf, sizeof buf);
+
+	// Response format: "\xff\xff\xff\xffinfo\n\key\value\key\value..."
+	szbuf.WriteLong(CONNECTIONLESS_HEADER);
+
+	// Build the info string manually: "info\n\p\48\map\...\..."
+	char info[512];
+	snprintf(info, sizeof info,
+		"info\n\\p\\49\\map\\%s\\dm\\1\\team\\0\\coop\\0\\numcl\\%d\\maxcl\\%d\\gamedir\\%s\\password\\%d\\host\\%s",
+		getMapName(),
+		(int)(getPlayersCount() - getPlayingBots()),
+		getVisibleMaxPlayers(),
+		getGameDir(),
+		(int)getIsPasswordSet(),
+		getHostName()
+	);
+
+	szbuf.Write(info, strlen(info) + 1); // include null terminator
+
+	g_RehldsFuncs->NET_SendPacket(szbuf.GetCurSize(), szbuf.GetData(), to);
+}
+
+void CServerInfo::sendXash3DNetInfoResponse(const netadr_t& to, const char* args, int argsLen)
+{
+	// Parse: "netinfo <version> <context> <type>"
+	// Ensure null-termination for safe parsing
+	char argsCopy[128];
+	int copyLen = (argsLen < (int)sizeof(argsCopy) - 1) ? argsLen : (int)sizeof(argsCopy) - 1;
+	memcpy(argsCopy, args, copyLen);
+	argsCopy[copyLen] = '\0';
+
+	int version = 0, context = 0, type = 0;
+	if (sscanf(argsCopy, "netinfo %d %d %d", &version, &context, &type) < 3)
+		return;
+
+	char info[2048];
+	info[0] = '\0';
+
+	switch (type)
+	{
+	case 1: // NETAPI_REQUEST_SERVERINFO / PING
+		break;
+	case 2: // NETAPI_REQUEST_RULES
+	{
+		// Use the same cvar iteration that writeRulesList uses successfully
+		int count = 0;
+		int infoLen = 0;
+
+		// ReHLDS NET_SendPacket splits packets >1400 bytes using application-level
+		// multipacket protocol (0xFEFFFFFF) which Xash3D client doesn't reassemble
+		// for netinfo responses. Cap to fit in single UDP packet.
+		const int maxInfoLen = 1300;
+
+		for (cvar_t* var = g_RehldsFuncs->GetCvarVars(); var; var = var->next)
+		{
+			if (!(var->flags & FCVAR_SERVER))
+				continue;
+
+			if (!var->name || !var->string)
+				continue;
+
+			const char* value = var->string;
+			char protectedVal[2] = {'0', '\0'};
+
+			if (var->flags & FCVAR_PROTECTED)
+			{
+				if (var->string[0] && strcmp(var->string, "none") != 0)
+					protectedVal[0] = '1';
+				value = protectedVal;
+			}
+
+			// Skip cvars with empty values - they break the key\value parsing
+			if (!value[0])
+				continue;
+
+			size_t nameLen = strlen(var->name);
+			size_t valLen = strlen(value);
+			int needed = 1 + (int)nameLen + 1 + (int)valLen;
+
+			if (infoLen + needed >= maxInfoLen - 32)
+				break;
+
+			info[infoLen++] = '\\';
+			memcpy(info + infoLen, var->name, nameLen);
+			infoLen += (int)nameLen;
+			info[infoLen++] = '\\';
+			memcpy(info + infoLen, value, valLen);
+			infoLen += (int)valLen;
+
+			count++;
+		}
+
+		info[infoLen] = '\0';
+
+		char countStr[32];
+		snprintf(countStr, sizeof countStr, "\\rules\\%d", count);
+		if (infoLen + (int)strlen(countStr) < (int)sizeof(info))
+			strcat(info + infoLen, countStr);
+		break;
+	}
+	case 3: // NETAPI_REQUEST_PLAYERS
+	{
+		int count = 0;
+		for (int i = 0; i < m_maxPlayers; i++)
+		{
+			const CReunionPlayer* player = g_Players[i];
+			if (!player->getClient()->IsConnected())
+				continue;
+
+			char entry[256];
+			snprintf(entry, sizeof entry, "\\p%dname\\%s\\p%dfrags\\%d\\p%dtime\\%f",
+				count, player->getClient()->GetName(),
+				count, (int)(m_pEdicts[i + 1].v.frags),
+				count, m_realTime - player->getConnectionTime());
+
+			if (strlen(info) + strlen(entry) < sizeof(info) - 32)
+				strcat(info, entry);
+
+			count++;
+		}
+		char countStr[32];
+		snprintf(countStr, sizeof countStr, "\\players\\%d", count);
+		strcat(info, countStr);
+		break;
+	}
+	default:
+		// Unknown type - send error
+		strcpy(info, "\\neterror\\undefined");
+		break;
+	}
+
+	// Response: "\xff\xff\xff\xffnetinfo <context> <type> <infostring>\n"
+	char response[4096];
+	snprintf(response, sizeof response, "netinfo %d %d %s\n", context, type, info);
+
+	uint8 buf[4096 + 32];
+	CSizeBuf szbuf(buf, sizeof buf);
+	szbuf.WriteLong(CONNECTIONLESS_HEADER);
+	szbuf.Write(response, strlen(response));
+
+	g_RehldsFuncs->NET_SendPacket(szbuf.GetCurSize(), szbuf.GetData(), to);
+}
+
 #define equal(x, s) !memcmp(x, s, sizeof s - 1)
 
 bool CServerInfo::handleQueryGlobal(IRehldsHook_PreprocessPacket* chain, CSizeBuf& szbuf, const netadr_t& from)
@@ -323,6 +469,24 @@ bool CServerInfo::handleQueryGlobal(IRehldsHook_PreprocessPacket* chain, CSizeBu
 		{
 			if (equal(szbuf.GetData() + 4, GETCHALLENGE)) {
 				break;
+			}
+			return false;
+		}
+
+		case 'i': // Xash3D FWGS "info NN" query
+		{
+			if (szbuf.GetCurSize() >= 10 && equal(szbuf.GetData() + 4, "info ")) {
+				sendXash3DInfoResponse(from);
+				return false;
+			}
+			return false;
+		}
+
+		case 'n': // Xash3D FWGS "netinfo" query
+		{
+			if (szbuf.GetCurSize() >= 15 && equal(szbuf.GetData() + 4, "netinfo ")) {
+				sendXash3DNetInfoResponse(from, (const char*)(szbuf.GetData() + 4), szbuf.GetCurSize() - 4);
+				return false;
 			}
 			return false;
 		}
@@ -470,6 +634,30 @@ bool CServerInfo::handleQuery(IRehldsHook_PreprocessPacket* chain, uint8* data, 
 		case 'g': // getchallenge
 		{
 			if (equal(data + 4, GETCHALLENGE) && !m_queryLimiter.allowQuery(from, true)) {
+				return false;
+			}
+			break;
+		}
+
+		case 'i': // Xash3D FWGS "info NN" query
+		{
+			// Packet format: "\xff\xff\xff\xffinfo NN" where NN is protocol version
+			// We match "info " at data+4 (after the connectionless header)
+			if (len >= 10 && equal(data + 4, "info ")) {
+				if (m_queryLimiter.allowQuery(from)) {
+					sendXash3DInfoResponse(from);
+				}
+				return false;
+			}
+			break;
+		}
+
+		case 'n': // Xash3D FWGS "netinfo" query (server details, players, rules)
+		{
+			if (len >= 15 && equal(data + 4, "netinfo ")) {
+				if (m_queryLimiter.allowQuery(from)) {
+					sendXash3DNetInfoResponse(from, (const char*)(data + 4), len - 4);
+				}
 				return false;
 			}
 			break;

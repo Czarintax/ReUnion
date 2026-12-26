@@ -68,6 +68,8 @@ protected:
 	void sendRulesList(const netadr_t& to);
 	void sendServerInfo(const netadr_t& to, server_answer_type sat);
 	void sendPlayersList(const netadr_t& to);
+	void sendXash3DInfoResponse(const netadr_t& to);
+	void sendXash3DNetInfoResponse(const netadr_t& to, const char* args, int argsLen);
 	void sendResponse(const netadr_t& adr, response_t& response);
 
 private:
